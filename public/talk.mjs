@@ -186,44 +186,134 @@ export function talkSpeech() {
   live.nudge = ''
   return true
 }
-function resetLive() { live.rows = []; live.green = new Map(); live.nudged = new Set(); live.nudge = '' }
+function resetLive() { live.rows = []; live.green = new Map(); live.nudged = new Set(); live.nudge = ''; later = [] }
 
 function gapPanel(ctx) {
   const { escape, icon } = ctx
   const rows = liveRows(ctx)
   const open = data(ctx).missed.filter(item => item.state === 'open').length
   return '<section class="talk-gaps" aria-label="' + t('talk.liveTitle') + '"><h2>' + t('talk.liveTitle') + ' <small>' + t('talk.liveOpen', { n: open }) + '</small></h2>' +
-    '<ol aria-live="polite">' + rows.map(item => '<li class="tier-' + item.tier + (item.state === 'answered' ? ' green' : '') + (live.nudge === item.key ? ' nudge' : '') + (item === rows.find(row => row.state !== 'answered') ? ' next" data-next="' + t('talk.next') : '') + '">' +
+    '<ol aria-live="polite">' + rows.map(item => '<li class="tier-' + item.tier + (item.state === 'answered' ? ' green' : '') + (live.nudge === item.key ? ' nudge' : '') + '">' +
       '<span class="talk-tier">' + (item.state === 'answered' ? icon('check') : item.tier) + '</span><div><b>' + escape(item.follow ? pick(item.title) : fieldTitle(item.field)) + '</b>' +
       (item.state === 'answered'
         ? '<small>' + escape(t('talk.heard', { q: String(item.heard || '').slice(0, 90) })) + '</small>'
         : (live.nudge === item.key ? '<em>' + t('talk.nudge') + '</em>' : '') + '<small>“' + escape(pick(item.question)) + '”</small>') + '</div></li>').join('') + '</ol></section>'
 }
 
-/** One progress number with its bar, and the customer's last sentence, as in the mock's active visit. */
-function liveProgress(ctx) {
-  const { filled, total } = counts(ctx.result())
-  const heard = ctx.state().segments.filter(segment => segment.speaker !== 'Copilot' && segment.text).at(-1)
-  return '<div class="talk-progress"><b>' + t('talk.progress', { filled, total }) + '</b><div class="visit-bar" aria-hidden="true"><i style="width:' + (total ? Math.round(filled / total * 100) : 0) + '%"></i></div>' +
-    (heard ? '<p class="talk-just">' + ctx.icon('audio-lines') + '<span>' + t('talk.justHeard') + ' “' + ctx.escape(String(heard.text).slice(0, 110)) + (String(heard.text).length > 110 ? '…' : '') + '”</span></p>' : '') + '</div>'
+// ---- Live: the active visit, laid out like the frozen mock. ----
+// Top: whose visit, the recording state, the last sentence heard. Then one progress number (tier 1 = required),
+// one next step, the photos so far and what was just filled. At the bottom: Ask, Photo, Finish.
+let later = []          // keys the consultant moved back with "Later"
+let answer = null       // the open Ask sheet: { question, text, basis, busy }
+
+const required = ctx => data(ctx).missed.filter(item => item.tier === 1)
+
+function nextStep(ctx, rows) {
+  const { escape, icon, action } = ctx
+  const open = rows.filter(item => item.state !== 'answered')
+  const next = open.find(item => !later.includes(item.key)) || open[0]
+  if (!next) return '<div class="live-next done"><div class="live-kicker ok">' + t('live.allRequired') + '</div><h3>' + t('live.covered') + '</h3><p>' + t('live.canFinish') + '</p></div>'
+  const title = next.follow ? pick(next.title) : fieldTitle(next.field)
+  const photo = next.field?.type === 'Image'
+  const primary = photo ? answerForm(ctx, next).replace(/^<div class="talk-answer-form">|<\/div>$/g, '')
+    : '<button type="button" class="btn primary" data-action="talk-ask" data-key="' + escape(next.key) + '" aria-expanded="' + (asking === next.key) + '">' + icon('message-circle-question') + '<span>' + t('talk.askNow') + '</span></button>'
+  return '<div class="live-next" data-key="' + escape(next.key) + '"><div class="live-kicker">' + t('talk.next') + '<span class="pill ' + (next.tier === 1 ? 'blue' : 'neutral') + '">' + t(next.tier === 1 ? 'live.required' : 'talk.tier' + next.tier) + '</span></div>' +
+    '<h3>' + escape(title) + '</h3><p class="live-q">“' + escape(pick(next.question)) + '”</p>' +
+    '<div class="live-act">' + primary + (open.length > 1 ? '<button type="button" class="btn outline" data-action="talk-later" data-key="' + escape(next.key) + '">' + t('live.later') + '</button>' : '') + '</div>' +
+    (asking === next.key && !photo ? answerForm(ctx, next) : '') +
+    ((next.why || next.reason) ? '<p class="live-why">' + icon('info') + '<span>' + escape(pick(next.why || next.reason)) + '</span></p>' : '') + '</div>'
+}
+
+function photoStrip(ctx) {
+  const { escape } = ctx
+  const photos = ctx.state().photos.slice(-8).reverse()
+  const tone = image => image.status === 'accepted' ? ['green', t('live.checked')] : image.status === 'rejected' ? ['red', t('live.retake')] : ['amber', t('live.checking')]
+  return '<div class="live-sec"><span>' + t('live.photos') + '</span><a class="link" href="#photos">' + t('live.allPhotos') + '</a></div>' +
+    (photos.length ? '<div class="live-strip">' + photos.map(image => { const [cls, label] = tone(image); return '<figure><img src="' + escape(image.thumb || image.url || '') + '" alt=""><figcaption>' + escape(image.label || image.title || '') + '</figcaption><span class="pill ' + cls + '">' + label + '</span></figure>' }).join('') + '</div>'
+      : '<p class="live-empty">' + t('live.noPhotos') + '</p>')
+}
+
+function justFilled(ctx) {
+  const { escape, icon } = ctx
+  const filled = ctx.result().items.filter(item => item.status === 'filled' && item.type !== 'Signature' && item.evidence.some(source => source.kind === 'transcript' && source.quote)).slice(-3).reverse()
+  if (!filled.length) return ''
+  return '<div class="live-sec"><span>' + t('live.justFilled') + '</span><a class="link" href="#checklist">' + t('live.viewAll') + '</a></div>' +
+    filled.map(item => { const quote = item.evidence.find(source => source.kind === 'transcript' && source.quote).quote
+      return '<div class="live-item"><div><b>' + escape(fieldTitle(item)) + '</b><span class="pill green">' + t('status.filled') + '</span></div><p>' + escape(item.values.map(value => optionLabel(value)).join(', ')) + '</p><small>' + icon('message-circle') + '“' + escape(quote.length > 70 ? quote.slice(0, 67) + '…' : quote) + '”</small></div>' }).join('')
 }
 
 function liveScreen(ctx) {
-  const { icon, action } = ctx
+  const { icon, action, escape } = ctx
+  const state = ctx.state()
   const paused = ctx.paused?.()
   const status = replay ? t('talk.replaying', { speed: replay.speed })
     : paused ? t('talk.paused')
       : ({ live: t('talk.statusLive'), connecting: t('talk.statusConnecting'), reconnecting: t('talk.statusReconnecting') })[ctx.liveStatus?.()] || (ctx.captions?.() ? t('talk.statusCaptions') : t('talk.statusRecorded'))
-  return '<h1 class="sr-only">' + t('g.recording') + '</h1><div class="talk-live-head' + (paused ? ' paused' : '') + '">' +
-    '<div class="guide-orb small" aria-hidden="true"><i></i><i></i><span>' + icon(replay ? 'play' : paused ? 'pause' : 'mic') + '</span></div>' +
-    '<div><div class="guide-timer" data-timer>' + (replay ? time(ctx.state().segments.at(-1)?.timeSeconds || 0) : '00:00') + '</div>' +
-    '<p class="guide-listen" role="status">' + (replay ? status : paused ? status : t('g.listening')) + '</p>' + (!replay && !paused ? '<small class="talk-status">' + status + '</small>' : '') + '</div></div>' +
-    liveProgress(ctx) +
-    gapPanel(ctx) +
-    '<div class="talk-live-actions">' + (replay
-      // A judge need not wait the 90 seconds: skip runs the rest of the sample through the same analysis at once.
-      ? action('talk-stop-replay', t('talk.stopReplay'), 'square', 'outline') + action('talk-skip-replay', t('talk.skipReplay'), 'skip-forward', 'primary big')
-      : (paused ? action('talk-resume', t('talk.resume'), 'play', 'outline') : action('talk-pause', t('talk.pause'), 'pause', 'outline')) + action('stop', t('rec.stop'), 'square', 'primary big')) + '</div>'
+  const need = required(ctx)
+  const verified = need.filter(item => item.state !== 'open').length
+  const heard = state.segments.filter(segment => segment.speaker !== 'Copilot' && segment.text).at(-1)
+  const rows = liveRows(ctx)
+  // Pause and Stop stay one tap away in the header; Finish below explains what is still open before stopping.
+  const control = replay ? action('talk-stop-replay', t('talk.stopReplay'), 'square', 'link') + action('talk-skip-replay', t('talk.skipReplay'), 'skip-forward', 'link')
+    : (paused ? action('talk-resume', t('talk.resume'), 'play', 'link') : action('talk-pause', t('talk.pause'), 'pause', 'link')) + action('stop', t('rec.stop'), 'square', 'link stop')
+  return '<div class="live">' +
+    '<div class="live-top"><span>' + t('live.active') + '</span></div>' +
+    '<h1>' + escape(state.name || t('g.recording')) + '</h1>' + (state.place ? '<p class="live-place">' + escape(state.place) + '</p>' : '') +
+    '<div class="talk-live-head' + (paused ? ' paused' : '') + '"><p class="live-rec"><i aria-hidden="true"></i><span class="guide-listen" role="status">' + (replay || paused ? status : t('g.listening')) + '</span><span aria-hidden="true">·</span><span class="guide-timer" data-timer>' + (replay ? time(state.segments.at(-1)?.timeSeconds || 0) : '00:00') + '</span></p>' +
+      '<span class="live-saved">' + icon('check') + t('live.saved') + '</span></div><div class="live-controls">' + control + '</div>' +
+    (!replay && !paused ? '<small class="talk-status">' + status + '</small>' : '') +
+    (heard ? '<p class="talk-just">' + icon('audio-lines') + '<span>' + t('talk.justHeard') + ' “' + escape(String(heard.text).slice(0, 110)) + (String(heard.text).length > 110 ? '…' : '') + '”</span></p>' : '') +
+    '<div class="talk-progress"><b>' + t('live.verified', { n: verified, total: need.length }) + '</b><div class="visit-bar" aria-hidden="true"><i style="width:' + (need.length ? Math.round(verified / need.length * 100) : 0) + '%"></i></div></div>' +
+    nextStep(ctx, rows) + gapPanel(ctx) + photoStrip(ctx) + justFilled(ctx) +
+    '<nav class="live-dock" aria-label="' + t('live.controls') + '">' +
+      '<button type="button" data-action="live-ask">' + icon('message-circle') + '<span>' + t('live.ask') + '</span></button>' +
+      '<button type="button" data-action="photo" class="shutter">' + '<i>' + icon('camera') + '</i><span>' + t('live.photo') + '</span></button>' +
+      '<button type="button" data-action="live-finish">' + icon('check') + '<span>' + t('live.finish') + '</span></button></nav></div>'
+}
+
+/** The Ask sheet: one question about this visit, answered from its checklist and transcript. */
+function askSheet(ctx) {
+  const { escape, icon } = ctx
+  const ideas = [t('live.idea1'), t('live.idea2')]
+  return '<p class="muted">' + t('live.askLead') + '</p>' +
+    (answer?.question ? '<div class="live-asked"><b>' + escape(answer.question) + '</b><small>' + t('live.youAsked') + '</small></div>' : '') +
+    (answer?.busy ? '<div class="guide-wait" role="status">' + icon('loader-circle') + '<span>' + t('g.oneMoment') + '</span></div>' : '') +
+    (answer?.text ? '<div class="live-answer" role="status"><p>' + escape(answer.text) + '</p><small>' + escape(answer.basis || '') + '</small></div>' : '') +
+    '<div class="live-ideas">' + ideas.map(idea => '<button type="button" class="btn outline" data-action="live-idea" data-q="' + escape(idea) + '">' + escape(idea) + '</button>').join('') + '</div>' +
+    '<form id="live-ask-form" class="live-ask-form"><label for="live-ask-in">' + t('live.yourQuestion') + '</label><div><input id="live-ask-in" name="q" autocomplete="off" maxlength="300" placeholder="' + escape(t('live.askPh')) + '" required><button class="btn primary" type="submit">' + t('live.ask') + '</button></div></form>'
+}
+
+/** Without a key (or offline) the answer comes from the checklist itself: what is still open, costliest first. */
+function localAnswer(ctx) {
+  const open = data(ctx).missed.filter(item => item.state === 'open').sort((a, b) => a.tier - b.tier)
+  const names = open.slice(0, 3).map(item => fieldTitle(item.field))
+  return { text: open.length ? t('live.localOpen', { n: open.filter(item => item.tier === 1).length, names: names.join(' · ') }) : t('live.localNone'), basis: t('live.localBasis', { n: open.length }) }
+}
+
+async function ask(ctx, question) {
+  answer = { question, busy: true }
+  ctx.modal(t('live.askTitle'), askSheet(ctx))
+  const result = ctx.result()
+  const items = result.items.filter(item => item.type !== 'Signature').map(item => ({ title: item.title, status: item.status, value: item.values.join(', ') }))
+  const segments = ctx.state().segments.filter(segment => segment.speaker !== 'Copilot').slice(-80).map(({ speaker, text }) => ({ speaker, text }))
+  try {
+    const reply = await ctx.request('/api/ask-visit', { question, items, segments })
+    answer = { question, text: reply.answer, basis: reply.basis }
+  } catch {
+    answer = { question, ...localAnswer(ctx) }
+  }
+  if (globalThis.document?.querySelector('dialog[open] #live-ask-form')) ctx.modal(t('live.askTitle'), askSheet(ctx))
+}
+
+/** The Finish sheet: ready for planning or not, the required items still open, and the way to end the recording. */
+function finishSheet(ctx) {
+  const { escape, icon, action } = ctx
+  const open = required(ctx).filter(item => item.state === 'open')
+  return '<p class="muted">' + (open.length ? t('live.notReadyLead', { n: open.length }) : t('live.readyLead')) + '</p>' +
+    (open.length ? '<div class="live-req">' + open.map(item => '<div>' + icon(item.field?.type === 'Image' ? 'camera' : 'square') + '<span><b>' + escape(fieldTitle(item.field)) + '</b><small>' + escape(pick(item.question)) + '</small></span></div>').join('') + '</div>' : '') +
+    '<div class="live-end">' + (open.length ? '<button type="button" class="btn primary big" data-action="live-next">' + t('live.doNext') + '</button>' : '') +
+    (replay ? action('talk-skip-replay', t('talk.skipReplay'), 'skip-forward', (open.length ? 'outline' : 'primary') + ' big') : action('stop', t('rec.stop'), 'square', (open.length ? 'outline' : 'primary') + ' big')) + '</div>' +
+    '<p class="live-note">' + t('live.afterStop') + '</p>'
 }
 
 // ---- Before recording: consent. Notes only: nothing is recorded. ----
@@ -358,6 +448,7 @@ async function startConsented(ctx) {
 /** Talk actions. True when the action was this module's (it may still be running). */
 export function talkAction(kind, button, ctx) {
   const key = button?.dataset?.key
+  if ((kind === 'stop' || kind === 'talk-skip-replay') && globalThis.document?.querySelector('dialog[open]')) ctx.closeDialog()
   if (kind === 'talk-consent') { mode = 'consent'; ctx.render(); return true }
   if (kind === 'talk-record-more') {
     if (ctx.state().consent) { resetLive(); void ctx.startRecording().then(() => { if (ctx.recording() && ctx.realtime()) ctx.startLive() }) } else { mode = 'consent'; ctx.render() }
@@ -373,6 +464,18 @@ export function talkAction(kind, button, ctx) {
     void finishReplay(ctx); return true
   }
   if (kind === 'talk-pause') { ctx.pause(); return true }
+  if (kind === 'talk-later') { later = [...later.filter(item => item !== key), key]; asking = ''; ctx.render(); return true }
+  if (kind === 'live-ask') { answer = null; ctx.modal(t('live.askTitle'), askSheet(ctx)); return true }
+  if (kind === 'live-idea') { void ask(ctx, button.dataset.q); return true }
+  if (kind === 'live-finish') { ctx.modal(finishReady(ctx).ok && !required(ctx).some(item => item.state === 'open') ? t('live.ready') : t('live.notReady'), finishSheet(ctx)); return true }
+  if (kind === 'live-next') {
+    ctx.closeDialog()
+    const key = required(ctx).find(item => item.state === 'open')?.key
+    if (key) { later = later.filter(item => item !== key); asking = ''; live.rows = [key, ...live.rows.filter(item => item !== key)] }
+    ctx.render()
+    globalThis.document?.querySelector('.live-next')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    return true
+  }
   if (kind === 'talk-resume') { ctx.resume(); return true }
   if (kind === 'talk-ask') {
     asking = asking === key ? '' : key
@@ -405,6 +508,11 @@ export function talkSubmit(form, formData, ctx) {
     const segments = parseTranscript(text).map(segment => segment.speaker === 'Unidentified speaker' ? { ...segment, speaker: t('talk.notesSpeaker') } : segment)
     mode = ''
     void ctx.analyze(segments)
+    return true
+  }
+  if (form.id === 'live-ask-form') {
+    const question = String(formData.get('q') || '').trim()
+    if (question) void ask(ctx, question)
     return true
   }
   if (!form.classList?.contains('talk-answer-form')) return false
